@@ -1,131 +1,237 @@
-"""Pluggable LLM client with streaming.
+"""Language models behind one small interface: messages in, text out as it is written."""
 
-Three providers behind one interface:
-  - anthropic: Claude via the official `anthropic` Python SDK (ANTHROPIC_API_KEY,
-    model from ANTHROPIC_MODEL). Async streaming via `messages.create(stream=True)`,
-    parsing text deltas out of `content_block_delta` SSE events. (The 1.x SDK no
-    longer exposes sampling params like temperature on the Messages API, so we
-    stream with model defaults.)
-  - openai: GPT-4 family via the official `openai` SDK (OPENAI_API_KEY,
-    model from OPENAI_MODEL).
-  - mock: canned streaming replies. Used when no key is present, so the whole
-    voice -> AI -> voice loop can be exercised end-to-end without any key.
-
-Provider selection (LLM_PROVIDER): "anthropic" | "openai" | "mock". When unset,
-auto-select: anthropic if ANTHROPIC_API_KEY is present, else openai if
-OPENAI_API_KEY is present, else mock.
-"""
 import asyncio
 import logging
-import random
-from typing import AsyncIterator, Protocol
+import re
+from collections.abc import AsyncGenerator, AsyncIterator
+from typing import Any, ClassVar, Protocol
 
-from anthropic import AsyncAnthropic
-from openai import AsyncOpenAI
+import anthropic
+import openai
 
-from .config import Settings
+from .config import ProviderName, Settings
+from .safety import Concern, screen
 
 log = logging.getLogger(__name__)
 
-
-class LLMClient(Protocol):
-    async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
-        """Yield response tokens (or token-ish chunks) as they arrive."""
-        ...
+Messages = list[dict[str, str]]
 
 
-def _split_system(messages: list[dict]) -> tuple[str | None, list[dict]]:
-    """Anthropic takes the system prompt as a separate parameter, so strip any
-    system-role messages out of the turn list and return them joined."""
-    system_parts = [m["content"] for m in messages if m.get("role") == "system"]
-    turns = [m for m in messages if m.get("role") in ("user", "assistant")]
-    system = "\n\n".join(system_parts) if system_parts else None
-    return system, turns
+class LLMError(Exception):
+    """A failure with a message that is safe to show. Provider detail goes to the log only."""
+
+    def __init__(self, code: str, public: str, *, retryable: bool = True, detail: str = ""):
+        super().__init__(detail or code)
+        self.code = code
+        self.public = public
+        self.retryable = retryable
 
 
-class AnthropicLLMClient:
-    """Claude streaming client (async, text-only chunks)."""
+def _busy(detail: str) -> LLMError:
+    return LLMError("llm_busy", "I can't answer just now. Try again in a moment.", detail=detail)
 
-    def __init__(self, settings: Settings):
-        self._client = AsyncAnthropic(api_key=settings.anthropic_api_key)
-        self._model = settings.anthropic_model
 
-    async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
-        system, turns = _split_system(messages)
-        # `max_tokens` is required by the Anthropic API. Note: anthropic>=1.x
-        # no longer exposes sampling params (temperature/top_p) on the Messages
-        # API, so we stream with model defaults and `create(stream=True)`,
-        # parsing text deltas out of the SSE event stream.
-        stream = await self._client.messages.create(
-            model=self._model,
-            max_tokens=1024,
-            system=system,
-            messages=turns,
-            stream=True,
+def _setup(detail: str) -> LLMError:
+    return LLMError(
+        "llm_setup",
+        "The server isn't set up to reply. Its owner needs to check the model settings.",
+        retryable=False,
+        detail=detail,
+    )
+
+
+def _describe(exc: Exception) -> str:
+    """Error type, status and request id. Never the message: it can hold keys or content."""
+    parts = [type(exc).__name__]
+    for name in ("status_code", "request_id"):
+        if value := getattr(exc, name, None):
+            parts.append(f"{name}={value}")
+    return " ".join(parts)
+
+
+def _translate(exc: Exception) -> LLMError:
+    detail = _describe(exc)
+    status = getattr(exc, "status_code", None)
+    if status in (400, 401, 403, 404):
+        return _setup(detail)
+    return _busy(detail)
+
+
+class LLM(Protocol):
+    name: str
+    model: str
+
+    def stream(self, system: str, messages: Messages) -> AsyncGenerator[str]: ...
+
+
+class AnthropicLLM:
+    name = "anthropic"
+
+    def __init__(self, settings: Settings, client: anthropic.AsyncAnthropic | None = None):
+        key = settings.anthropic_api_key
+        self._client = client or anthropic.AsyncAnthropic(
+            api_key=key.get_secret_value() if key else None, max_retries=2, timeout=60.0
         )
-        async for event in stream:
-            if event.type == "content_block_delta":
-                delta = event.delta
-                if getattr(delta, "type", None) == "text_delta":
-                    text = getattr(delta, "text", "")
-                    if text:
-                        yield text
+        self.model = settings.anthropic_model
+        self._max_tokens = settings.llm_max_tokens
+        self._effort = settings.anthropic_effort
+
+    async def stream(self, system: str, messages: Messages) -> AsyncGenerator[str]:
+        options: dict[str, Any] = {}
+        if self._effort != "none":
+            options["output_config"] = {"effort": self._effort}
+        try:
+            async with self._client.messages.stream(
+                model=self.model,
+                max_tokens=self._max_tokens,
+                system=system,
+                messages=messages,  # type: ignore[arg-type]
+                **options,
+            ) as stream:
+                async for text in stream.text_stream:
+                    yield text
+                final = await stream.get_final_message()
+        except anthropic.APIError as exc:
+            raise _translate(exc) from exc
+        if final.stop_reason == "refusal":
+            raise LLMError(
+                "llm_declined",
+                "I can't respond to that one. You can put it another way.",
+                retryable=False,
+                detail="stop_reason=refusal",
+            )
 
 
-class OpenAILLMClient:
-    def __init__(self, settings: Settings):
-        self._client = AsyncOpenAI(
-            api_key=settings.openai_api_key,
+class OpenAILLM:
+    name = "openai"
+
+    def __init__(self, settings: Settings, client: openai.AsyncOpenAI | None = None):
+        key = settings.openai_api_key
+        self._client = client or openai.AsyncOpenAI(
+            api_key=key.get_secret_value() if key else "not-needed",
             base_url=settings.openai_base_url or None,
+            max_retries=2,
+            timeout=60.0,
         )
-        self._model = settings.openai_model
+        self.model = settings.openai_model
+        # OpenAI wants the newer name. Compatible servers mostly know the older one.
+        limit = "max_tokens" if settings.openai_base_url else "max_completion_tokens"
+        self._options: dict[str, Any] = {limit: settings.llm_max_tokens}
 
-    async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
-        stream = await self._client.chat.completions.create(
-            model=self._model,
-            messages=messages,
-            stream=True,
-            temperature=0.7,
-        )
-        async for chunk in stream:
-            delta = chunk.choices[0].delta.content
-            if delta:
-                yield delta
-
-
-# Canned replies used when no API key is configured. Kept short on purpose —
-# they exercise the streaming + TTS pipeline without pretending to be a live model.
-MOCK_REPLIES = [
-    "I hear you. Tell me more about what's weighing on your mind — I'm listening.",
-    "That's a lot to carry. What part of it feels heaviest right now?",
-    "Interesting. And how did that make you feel, honestly?",
-    "I'm here for all of it — the messy parts especially. Go on.",
-    "It sounds like you've been thinking about this for a while. What's the piece you haven't said out loud yet?",
-]
+    async def stream(self, system: str, messages: Messages) -> AsyncGenerator[str]:
+        try:
+            stream: Any = await self._client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "system", "content": system}, *messages],  # type: ignore[list-item]
+                stream=True,
+                **self._options,
+            )
+            async with stream:
+                async for chunk in stream:
+                    # Usage and content-filter chunks arrive with no choices.
+                    if chunk.choices and (text := chunk.choices[0].delta.content):
+                        yield text
+        except openai.APIError as exc:
+            raise _translate(exc) from exc
 
 
-class MockLLMClient:
-    async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
-        reply = random.choice(MOCK_REPLIES)
-        # Stream word-by-word to mimic real token streaming.
-        for word in reply.split(" "):
-            yield word + " "
-            await asyncio.sleep(0.03)
+class MockLLM:
+    """A scripted stand-in, so the whole app runs with no key. It does not understand you."""
+
+    name = "mock"
+    model = "mock"
+
+    _REPLIES = (
+        "You said, “{echo}.” What's the part of that you keep coming back to?",
+        "Okay. That sounds like it's been sitting with you for a while, and I'm glad you said it "
+        "out loud. If a friend told you the same thing, what would you say to them?",
+        "Thank you for telling me. There's what happened, and then there's what you've been "
+        "telling yourself about it. Which one is heavier?",
+        "That makes sense to me. You don't have to fix it tonight. What would make tomorrow "
+        "a little easier?",
+    )
+    _CARE: ClassVar = {
+        Concern.SELF: "I'm really glad you told me, and I want to ask you directly. Are you "
+        "thinking about ending your life? You don't have to hold this alone. There are people on "
+        "your screen you can reach right now, and I'd like you to contact one of them.",
+        Concern.DANGER: "I believe you, and I'm glad you told me. Are you safe right now? If "
+        "you're not, please call emergency services. The people on your screen can help too.",
+        Concern.OTHERS: "I'm glad you said that instead of doing it. I want everyone to be safe, "
+        "you included. Can you get some distance from them right now, and call someone?",
+    }
+
+    def __init__(self, first_token_ms: int = 150, tokens_per_second: float = 40.0):
+        self._first = first_token_ms / 1000
+        self._gap = 1 / tokens_per_second
+
+    async def stream(self, system: str, messages: Messages) -> AsyncGenerator[str]:
+        said = messages[-1]["content"] if messages else ""
+        turn = sum(m["role"] == "user" for m in messages) - 1
+        found = screen(said)
+        if found:
+            reply = self._CARE[sorted(found.concerns, key=list(Concern).index)[0]]
+        else:
+            clause = re.split(r"[.,;!?\n]", said)[0]
+            echo = " ".join(clause.split()[:10])
+            reply = self._REPLIES[turn % len(self._REPLIES)].format(echo=echo)
+        await asyncio.sleep(self._first)
+        for i, word in enumerate(reply.split(" ")):
+            if i:
+                await asyncio.sleep(self._gap)
+            yield word if i == 0 else f" {word}"
 
 
-def get_llm_client(settings: Settings) -> LLMClient:
-    provider = settings.resolved_provider
-    if provider == "anthropic":
-        log.info("LLM: Anthropic provider, model=%s", settings.anthropic_model)
-        return AnthropicLLMClient(settings)
-    if provider == "openai":
-        log.info("LLM: OpenAI provider, model=%s", settings.openai_model)
-        return OpenAILLMClient(settings)
-    if settings.llm_provider.strip().lower() not in ("mock", ""):
-        log.warning(
-            "LLM: LLM_PROVIDER=%r selected but no API key for it is set — running in MOCK mode",
-            settings.llm_provider,
-        )
-    else:
-        log.warning("LLM: no API key configured — running in MOCK mode")
-    return MockLLMClient()
+class ReliableLLM:
+    """Adds a first-word timeout and, optionally, a second provider to fall back on."""
+
+    def __init__(self, primary: LLM, fallback: LLM | None, first_token_timeout_s: float):
+        self._models = [primary] + ([fallback] if fallback else [])
+        self._timeout = first_token_timeout_s
+        self.name = primary.name
+        self.model = primary.model
+
+    async def stream(self, system: str, messages: Messages) -> AsyncGenerator[str]:
+        for i, model in enumerate(self._models):
+            started = False
+            tokens = model.stream(system, messages)
+            try:
+                async for token in self._with_deadline(tokens):
+                    started = True
+                    yield token
+                return
+            except LLMError as exc:
+                log.warning("llm failed provider=%s %s", model.name, exc)
+                last = i == len(self._models) - 1
+                # Once words are out, switching models would change the voice mid-sentence.
+                if started or last or exc.code == "llm_declined":
+                    raise
+            finally:
+                await tokens.aclose()
+
+    async def _with_deadline(self, tokens: AsyncIterator[str]) -> AsyncIterator[str]:
+        try:
+            async with asyncio.timeout(self._timeout):
+                first = await anext(tokens, None)
+        except TimeoutError as exc:
+            raise _busy("no first token in time") from exc
+        if first is None:
+            raise _busy("empty reply")
+        yield first
+        async for token in tokens:
+            yield token
+
+
+def _build(name: ProviderName, settings: Settings) -> LLM:
+    if not settings.provider_ready(name):
+        raise ValueError(f"LLM provider {name!r} is selected but its API key is not set")
+    if name == "anthropic":
+        return AnthropicLLM(settings)
+    if name == "openai":
+        return OpenAILLM(settings)
+    return MockLLM(settings.mock_first_token_ms, settings.mock_tokens_per_second)
+
+
+def build_llm(settings: Settings) -> ReliableLLM:
+    primary = _build(settings.provider, settings)
+    fallback = _build(settings.llm_fallback, settings) if settings.llm_fallback else None
+    return ReliableLLM(primary, fallback, settings.llm_first_token_timeout_s)

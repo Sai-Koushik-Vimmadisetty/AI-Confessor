@@ -1,0 +1,71 @@
+[project]
+name = "ai-confessor-backend"
+version = "2.0.0"
+description = "Real-time voice conversation server: FastAPI, WebSockets, streaming LLM, local speech."
+requires-python = ">=3.12,<3.14"
+license = "MIT"
+dependencies = [
+    "fastapi>=0.168,<0.169",
+    "uvicorn[standard]>=0.58,<0.59",
+    "pydantic>=2.14,<3",
+    "pydantic-settings>=2.16,<3",
+    "anthropic>=2.25,<3",
+    "openai>=3.75,<4",
+    # 2.x no longer bundles the phonemizer that Piper voices need, so stay on 1.13.
+    "sherpa-onnx==1.13.8",
+    # Holds the runtime library. Some sherpa-onnx wheels forget to declare it, so
+    # the lock file leaves it out unless it is named here.
+    "sherpa-onnx-core==1.13.8",
+    "numpy>=2.5,<3",
+    "prometheus-client>=0.27,<0.28",
+]
+
+[project.optional-dependencies]
+edge = ["edge-tts>=7.4,<8"]
+vosk = ["vosk==0.3.45"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+    "pytest-cov>=7.1",
+    "httpx>=0.29",
+    "websockets>=17",
+    "ruff>=0.17",
+    "mypy>=2.5",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["models: needs the local speech models (python -m app.speech.models)"]
+filterwarnings = ["ignore::DeprecationWarning:starlette.*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S", "SIM", "RUF"]
+# SIM905: a split string reads better than eighty quoted words.
+ignore = ["SIM905", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+"bench/*" = ["S101", "S603", "S607"]
+"evals/*" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["app"]
+
+[[tool.mypy.overrides]]
+module = ["sherpa_onnx.*", "vosk.*", "edge_tts.*"]
+ignore_missing_imports = true

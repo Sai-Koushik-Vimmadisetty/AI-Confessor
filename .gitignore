@@ -1,24 +1,20 @@
-# secrets & local config
 .env
 *.pem
 *.key
 
-# python
 __pycache__/
-*.py[cod]
 .venv/
-venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+backend/models
 
-# node
 node_modules/
 frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
 
-# vosk models (auto-downloaded; persisted via docker volume)
-models/
-backend/models/
-
-# IDE / OS
-.vscode/
-.idea/
 .DS_Store
+.idea/
+.vscode/
