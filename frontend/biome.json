@@ -1,0 +1,7 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+  "files": { "includes": ["**", "!dist", "!test-results", "!playwright-report"] },
+  "formatter": { "indentStyle": "space", "lineWidth": 100 },
+  "linter": { "rules": { "style": { "noDescendingSpecificity": "off" } } },
+  "javascript": { "formatter": { "quoteStyle": "single" } }
+}
