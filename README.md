@@ -1,123 +1,136 @@
-# 🎙️ AI Confessor - Conversational AI Platform
+# AI Confessor
 
-A real-time conversational AI platform: speak into your mic, get a spoken AI
-reply back. FastAPI + WebSockets stream tokens from Claude or GPT-4 with low
-latency, Vosk transcribes your voice on the server, and Edge TTS voices the
-reply. Text chat works as a fallback. Everything runs in Docker with one
-command.
+Say something out loud. It listens, waits until you have finished, and talks back.
+You can interrupt it mid-sentence.
 
-```
-Browser (mic / chat UI)
-   │  WebSocket /ws/chat (JSON: text, audio chunks, tokens, mp3 audio)
-   ▼
-FastAPI backend ──► Vosk STT (server-side) ──► Claude / GPT-4 (streaming) ──► Edge TTS ──► 🔊
-   │ per-connection session state (conversation history, sliding window)
-```
+![Four phone screens: the start page, listening, replying, and crisis lines](docs/images/phones.png)
 
-## Quick start
+- **Conversation, not commands.** Hands-free turn taking that tells a pause from an
+  ending, live transcription, and barge-in: talk over a reply and it stops.
+- **Your voice stays on the server.** Speech recognition and the voice both run
+  locally, on CPU. Only text goes to the language model.
+- **Nothing is written down.** No database, no transcripts in logs, no recordings.
+  The first screen says exactly who sees what, read from the server's real settings.
+- **Care when it matters.** Crisis lines appear as soon as someone sounds in danger,
+  even if the language model is down.
+
+## Run it
 
 ```bash
-cp .env.example .env          # add ANTHROPIC_API_KEY or OPENAI_API_KEY, or leave empty for MOCK mode
-docker compose up --build     # first run downloads the ~40 MB Vosk model automatically
+docker compose up --build        # then open http://localhost:3000
 ```
 
-Open **http://localhost:3000**, allow mic access, and talk.
+With no key it runs in demo mode: real speech, scripted replies. For real ones, copy
+`.env.example` to `.env` and set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Any
+OpenAI-compatible server works too, including Ollama, which keeps everything on your
+own machine.
 
-Without any API key the app runs in **MOCK mode**: canned streaming
-replies exercise the entire voice → AI → voice loop end-to-end.
+Browsers only allow the microphone on `localhost` or https. To put it online with
+automatic https, see [aws/README.md](aws/README.md).
 
-## Project layout
+## How it works
 
-```
-ai-confessor/
-├── backend/
-│   ├── app/
-│   │   ├── main.py        # FastAPI app, /ws/chat protocol, REST endpoints
-│   │   ├── config.py      # env-driven settings (no hardcoded secrets)
-│   │   ├── llm.py         # pluggable LLM client: Anthropic (Claude) / OpenAI streaming / mock
-│   │   ├── stt.py         # Vosk STT (server-side), auto-downloads small EN model
-│   │   ├── tts.py         # Edge TTS (free, keyless) -> MP3 bytes
-│   │   └── sessions.py    # per-connection session state + history window
-│   ├── tests/             # pytest suite (mock streaming, sessions, WS round-trip)
-│   ├── requirements.txt   # pinned
-│   └── Dockerfile
-├── frontend/              # React + TypeScript + Vite
-│   ├── src/
-│   │   ├── components/ChatWindow.tsx  # chat UI, streaming display
-│   │   └── lib/
-│   │       ├── ws.ts      # typed WebSocket client
-│   │       └── audio.ts   # mic capture (16 kHz PCM) + reply playback + speech fallback
-│   ├── public/pcm-processor.js        # AudioWorklet PCM capture
-│   ├── nginx.conf         # serves UI, proxies /api + /ws to backend
-│   └── Dockerfile         # multi-stage build -> nginx
-├── docker-compose.yml     # one-command local run
-├── .env.example           # every variable, no secrets
-├── .gitignore             # venv, node_modules, dist, .env, caches
-├── LICENSE
-├── aws/                   # EC2 deployment: script plus notes on the executed deployment
-└── docs/                  # final report, presentation deck, style reference
+```mermaid
+flowchart LR
+    subgraph Browser
+        mic[Microphone<br/>16 kHz PCM] 
+        play[Player<br/>one sentence at a time]
+    end
+    subgraph Server
+        vad[Silero VAD<br/>is someone talking?]
+        stt[Moonshine<br/>speech to text]
+        safe[Crisis screen]
+        llm[Claude, GPT<br/>or your own model]
+        cut[Sentence splitter]
+        tts[Piper<br/>text to speech]
+    end
+    mic -- WebSocket --> vad --> stt --> safe --> llm --> cut --> tts -- WebSocket --> play
+    vad -. "you started talking: stop" .-> llm
+    play -. "sentence 2 has started" .-> llm
 ```
 
-## Configuration
+Each sentence is voiced while the model is still writing the next one, so the wait
+doesn't grow with the length of the reply. The player reports which sentence it is on.
+When you interrupt, the server keeps only what you heard, and the model never refers
+to something you didn't.
 
-All settings come from environment variables (see `.env.example`):
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the design and the reasons behind it.
 
-| Variable | Default | Purpose |
+## Measured
+
+On 2 CPU cores with no GPU. The language model is simulated (first word after 600 ms,
+then 40 words a second) so the numbers don't depend on a provider. The speech is real.
+
+**Time from sending a message to the first sound:**
+
+| Reply | Voice the whole reply (version 1) | Voice each sentence (now) |
 |---|---|---|
-| `LLM_PROVIDER` | _(empty)_ | `anthropic` \| `openai` \| `mock`. Empty = auto-select: `ANTHROPIC_API_KEY` set → anthropic, else `OPENAI_API_KEY` set → openai, else mock |
-| `ANTHROPIC_API_KEY` | _(empty)_ | Claude key - wins auto-select when set |
-| `ANTHROPIC_MODEL` | `claude-sonnet-4-6` | Any Claude model ID |
-| `OPENAI_API_KEY` | _(empty)_ | OpenAI key - used when set and no Anthropic key present |
-| `OPENAI_MODEL` | `gpt-4o` | Any OpenAI chat model |
-| `OPENAI_BASE_URL` | _(empty)_ | Proxy / Azure-compatible endpoint |
-| `VOSK_MODEL_NAME` | `vosk-model-small-en-us-0.15` | STT model (auto-downloaded) |
-| `TTS_ENABLED` | `true` | Spoken replies on/off |
-| `TTS_VOICE` | `en-US-AriaNeural` | Edge TTS voice |
-| `MAX_HISTORY_MESSAGES` | `20` | Sliding history window per session |
+| 1 sentence | 1.1 s | 1.1 s |
+| 3 sentences | 2.0 s | 1.1 s |
+| 8 sentences | 4.3 s | 1.1 s |
 
-To add a new LLM provider: implement the `LLMClient` protocol in
-`backend/app/llm.py` and register it in `get_llm_client()`.
+**From your last word to the first sound back, with several people talking at once.**
+This includes the 0.7 s it waits to be sure you have finished:
 
-## WebSocket protocol
+| People | Median | 95th percentile |
+|---|---|---|
+| 1 | 2.0 s | 2.2 s |
+| 4 | 2.0 s | 2.2 s |
+| 8 | 2.4 s | 2.9 s |
+| 16 | 4.6 s | 8.4 s |
 
-`ws://localhost:8000/ws/chat` (via nginx at `/ws/chat` in compose).
+So two cores comfortably serve about eight simultaneous talkers. Run them yourself with
+`python -m bench.latency` and `python -m bench.load`.
 
-Client → server: `hello` · `text` · `audio_chunk` (base64 16 kHz/16-bit/mono PCM)
-· `end_audio` · `reset` · `ping`
+## Limits
 
-Server → client: `session` · `transcript` (partial + final) · `token` (streamed)
-· `audio` (base64 MP3 reply) · `response_done` · `reset_done` · `pong` · `error`
+- English only.
+- The recognizer is small, and it mishears words now and then ("have" for "had").
+- The crisis screen misses things. Its phrase matcher caught 16 of 27 unseen test
+  messages. The language model is a second check, and that layer has not been scored
+  yet. See [docs/SAFETY.md](docs/SAFETY.md). This is not a mental health service.
+- Tested in Chrome. Safari and Firefox haven't been tried yet.
+- Claude and OpenAI are tested against a local stand-in that speaks their wire format,
+  not yet with real keys. The Vosk and Edge TTS options haven't been run against the real
+  thing since the rebuild.
+- One server process. Conversations live in its memory, so a restart ends them.
+- Through loudspeakers in an echoing room it may hear itself. Headphones fix that.
 
-## Local dev (without Docker)
-
-```bash
-# backend
-cd backend && python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload          # http://localhost:8000
-
-# frontend
-cd frontend && npm install && npm run dev   # http://localhost:5173
-```
-
-## Tests
+## Work on it
 
 ```bash
-cd backend && source .venv/bin/activate
-pytest tests/ -v
+cd backend
+uv sync --all-extras
+uv run python -m app.speech.models                   # about 200 MB, once
+uv run uvicorn --factory app.main:create_app --reload
+
+cd frontend
+npm install && npm run dev                           # http://localhost:5173
 ```
 
-Covers: mock-mode streaming, session isolation (concurrent users), WebSocket
-round-trip, and that no secrets leak through public endpoints. STT/TTS are
-faked in the test suite (no model download, no network); the real Vosk model
-was verified separately (it transcribed a test clip exactly).
+| | |
+|---|---|
+| `backend/app/connection.py` | One visitor: socket, microphone, current reply |
+| `backend/app/turn.py` | One reply: model to sentences to voice |
+| `backend/app/speech/mic.py` | Turn taking |
+| `backend/app/safety.py` | Crisis screen |
+| `frontend/src/client.ts` | The browser's side of the conversation |
+| `frontend/src/state.ts` | Everything on screen, as one pure function |
 
-## AWS deployment
+```bash
+uv run pytest           # backend: unit tests, and whole conversations over a real socket
+npm test                # frontend: unit tests
+npm run e2e             # a real browser, with a recorded voice for a microphone
+```
 
-Actually deployed and running: EC2 `t3.medium` in `us-east-1` (Ubuntu 24.04),
-Docker Compose (backend + frontend/nginx), with free public HTTPS via a
-Cloudflare quick tunnel (browsers require HTTPS for mic access). The Claude
-API key lives server-side only in the backend `.env` (never in frontend code
-or Git). Live at https://passed-tampa-single-efforts.trycloudflare.com
-(quick-tunnel URLs change on redeploy). See `aws/README.md` for the full
-story, including how the deployment was automated.
+## Credits and licences
+
+The code is [MIT](LICENSE). It uses [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
+(Apache-2.0), [Moonshine](https://github.com/moonshine-ai/moonshine) tiny English (MIT),
+[Silero VAD](https://github.com/snakers4/silero-vad) (MIT), the Piper voice
+`libritts_r` (trained on LibriTTS-R, CC BY 4.0) and the Alegreya typefaces (OFL).
+sherpa-onnx 1.13 includes eSpeak NG, which is GPL-3.0. That matters if you distribute
+the built image.
+
+Version 1's report and slides are in [docs/v1](docs/v1). What changed since then, and
+why, is in [CHANGELOG.md](CHANGELOG.md).
