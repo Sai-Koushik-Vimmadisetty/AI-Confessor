@@ -1,50 +1,36 @@
-# AWS deployment (executed)
+# On AWS
 
-This folder documents how AI Confessor was actually deployed to AWS. The app
-is live on an EC2 instance, not just scripted.
+`stack.yaml` creates one EC2 instance with a fixed address, automatic https and no SSH
+port. The API key stays in Parameter Store, and only this instance can read it.
 
-## What is actually running
+> The template passes `cfn-lint`, and its setup script passes `shellcheck`. It has not
+> been deployed yet. The containers it starts have been tested.
 
-- EC2 `t3.medium` in `us-east-1`, Ubuntu 24.04.
-- Docker Compose on the host: `backend` (FastAPI on :8000) + `frontend`
-  (nginx serving the built React app, proxying `/api` and `/ws` to the backend).
-- Free public HTTPS via a Cloudflare quick tunnel pointed at the frontend.
-  HTTPS matters: browsers only grant microphone access on secure origins.
-- The Claude API key lives server-side only, in the backend `.env`
-  (`chmod 600`). It is never in frontend code, never in Git.
-- Live URL: https://passed-tampa-single-efforts.trycloudflare.com
-  (quick-tunnel URLs change on redeploy; a custom domain + named tunnel would
-  be the production step).
+It builds from the `main` branch on GitHub, so push first.
 
-## How it was deployed
+```bash
+# 1. Store the key. The leading space keeps it out of your shell history.
+ aws ssm put-parameter --type SecureString \
+    --name /ai-confessor/anthropic-api-key --value "sk-ant-..."
 
-`deploy-ec2.sh` is the original script: it provisions an EC2 instance over
-SSH, installs Docker, copies the project with `scp`, and runs
-`docker compose up`. It documents the intended approach (security group
-`ai-confessor-sg` with ports 22/3000/8000, 30 GB disk, `t3.medium` default).
+# 2. Create everything
+aws cloudformation deploy --stack-name ai-confessor --template-file aws/stack.yaml \
+    --capabilities CAPABILITY_IAM
 
-The actual live deployment used EC2 user-data automation instead of the
-SSH/`scp` path (no SSH access was available from the build environment):
-the instance boots, installs Docker, starts the compose stack, launches the
-Cloudflare tunnel, and publishes the tunnel URL through the frontend
-container so it can be looked up with a single curl. The result is the same
-stack the script describes: the same two containers, the same `.env`-driven
-config, the same Vosk model volume.
+# 3. Get the address. The first build takes several minutes.
+aws cloudformation describe-stacks --stack-name ai-confessor --query 'Stacks[0].Outputs'
+```
 
-## Verified on the live instance
+With no domain it uses a free `sslip.io` name made from the server's IP address. It keeps
+working across restarts, unlike a quick tunnel. Many people share that domain, so its
+certificate can occasionally be refused. With your own domain, add
+`--parameter-overrides SiteAddress=confessor.example.com` and point the domain at the
+`PointYourDomainHere` address.
 
-- Page loads over HTTPS with no interstitial.
-- Header shows `claude-sonnet-4-6` connected (not mock mode).
-- Live chat test: the AI replied "PONG" exactly to a one-word instruction,
-  proving a live Claude connection rather than canned replies.
+- **Update:** open the shell from the outputs, then
+  `cd /opt/confessor && sudo git pull && sudo docker compose up -d --build`
+- **If it doesn't come up:** `sudo cat /var/log/confessor-setup.log`
+- **Remove it all:** `aws cloudformation delete-stack --stack-name ai-confessor`
 
-## Production hardening (not done)
-
-- Replace the quick tunnel with a named Cloudflare tunnel on a custom domain
-  so the URL survives redeploys.
-- Move the API key to AWS Secrets Manager / SSM Parameter Store (server-side
-  only; never baked into images or user-data).
-- Tighten the security group: drop public SSH (port 22) and the direct
-  backend port (8000); keep only what the tunnel needs.
-- Multi-instance scale-out would need shared session state (sessions are
-  currently in-memory per worker; add Redis) plus a load balancer.
+The instance costs money for as long as it exists, and so does the model. The stack caps
+replies at 500 a day. Change that with `DailyTurnLimit`.
