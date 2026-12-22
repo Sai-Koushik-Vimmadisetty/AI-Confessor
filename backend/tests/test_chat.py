@@ -166,6 +166,25 @@ async def test_hands_free_turn(start):
     assert "transcript" in done["timings_ms"]
 
 
+async def test_carrying_on_after_a_long_pause_joins_both_halves(start):
+    server = await start()
+    server.llm.gap_s = 0.1
+    async with server.connect() as c:
+        await c.hello()
+        await c.send(type="voice.start")
+        server.recognizer.text = "I told him I was fine."
+        await speak(c, quiet=8)
+        await c.until("turn.start")
+        server.recognizer.text = "But I was angry."
+        await speak(c)
+        stopped, _ = await c.until("turn.interrupted")
+        assert stopped["text"] == ""  # they never heard the answer to half a thought
+        server.llm.gap_s = 0
+        await c.until("turn.done")
+    both = "I told him I was fine.\nBut I was angry."
+    assert server.llm.calls[-1][1] == [{"role": "user", "content": both}]
+
+
 async def test_push_to_talk_turn(start):
     server = await start()
     async with server.connect() as c:

@@ -112,6 +112,17 @@ async def test_the_start_of_the_first_word_is_kept():
     assert rig.heard[-1] >= 960 + 200  # speech plus lead-in
 
 
+async def test_carrying_on_right_after_the_cut_loses_nothing():
+    rig = Rig()
+    await rig.play(LOUD, 960)
+    await rig.play(QUIET, 704)
+    assert rig.events[-1][0] == "done"
+    rig.heard.clear()
+    await rig.play(LOUD, 480)
+    await rig.play(QUIET, 768)
+    assert rig.heard[-1] >= 480 + 256 + 320  # speech, lead-in, and the pause so far
+
+
 async def test_long_monologues_are_transcribed_in_pieces_and_joined():
     rig = Rig(text=lambda n: f"part{n}.")
     rig.mic._t = TurnTaking(partial_every_ms=10**9)

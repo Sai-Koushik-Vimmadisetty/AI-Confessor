@@ -169,6 +169,8 @@ class Mic:
     async def _end(self, text: str) -> None:
         self._epoch += 1
         self._active = False
+        # They may carry on this very moment, with a word that began before the cut.
+        self._lead_in.extend(self._piece[-(self._t.lead_in_ms // WINDOW_MS) :])
         self._piece = []
         self._ending = None
         await self._listener.on_utterance(text, self._last_speech_at)

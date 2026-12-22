@@ -48,6 +48,10 @@ A fixed silence is always wrong for somebody. `Mic` starts transcribing after 32
 quiet, while it would be waiting anyway. At 700 ms it looks at the words. "I lied to him."
 is finished, so it answers. "I lied to him because" is not, so it waits up to 1.6 s.
 
+It still guesses wrong sometimes. A sentence with a long pause in the middle can sound
+finished. So if someone carries on before the answer has started, the answer is dropped,
+both halves are joined, and the model replies to the whole thought.
+
 Long monologues are transcribed in pieces cut at a breath, since the recognizer was
 trained on short clips and starts inventing words on long ones.
 

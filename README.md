@@ -85,7 +85,8 @@ So two cores comfortably serve about eight simultaneous talkers. Run them yourse
 ## Limits
 
 - English only.
-- The recognizer is small, and it mishears words now and then ("have" for "had").
+- The recognizer is small. It got 3% of words wrong on 100 test sentences spoken by ten
+  computer voices. Expect more with real people, accents and noise.
 - The crisis screen misses things. Its phrase matcher caught 16 of 27 unseen test
   messages. The language model is a second check, and that layer has not been scored
   yet. See [docs/SAFETY.md](docs/SAFETY.md). This is not a mental health service.
