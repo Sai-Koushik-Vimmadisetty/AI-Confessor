@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: AI Confessor on one EC2 instance, with automatic https and no open SSH port.
+
+Parameters:
+  SiteAddress:
+    Type: String
+    Default: ""
+    Description: Your domain. Leave empty to use a free name based on the server's IP address.
+  ApiKeyParameter:
+    Type: String
+    Default: /ai-confessor/anthropic-api-key
+    AllowedPattern: "/[a-zA-Z0-9_./-]+"
+    Description: Name of the SSM SecureString parameter that holds the Anthropic API key.
+  DailyTurnLimit:
+    Type: Number
+    Default: 500
+    MinValue: 1
+    Description: Most replies per day, so a busy day can't run up the model bill.
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.medium, t3.large, c7i.large, c7i.xlarge]
+  GitRef:
+    Type: String
+    Default: main
+    AllowedPattern: "[a-zA-Z0-9_./-]+"
+  UbuntuImage:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+
+Conditions:
+  NoDomain: !Equals [!Ref SiteAddress, ""]
+
+Resources:
+  Web:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: AI Confessor, http and https only
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: udp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # A shell through Session Manager, instead of an SSH port.
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: read-api-key
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}
+
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Role]
+
+  Address:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  AddressLink:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt Address.AllocationId
+      InstanceId: !Ref Server
+
+  Server:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref UbuntuImage
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref Profile
+      SecurityGroupIds: [!GetAtt Web.GroupId]
+      MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 1 }
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: { VolumeSize: 20, VolumeType: gp3, Encrypted: true }
+      Tags:
+        - { Key: Name, Value: ai-confessor }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          exec > >(tee /var/log/confessor-setup.log) 2>&1
+
+          # Wait for the fixed address. Switching to it midway would break downloads.
+          meta=http://169.254.169.254/latest
+          token=$(curl -sX PUT "$meta/api/token" -H 'X-aws-ec2-metadata-token-ttl-seconds: 600')
+          until [ "$(curl -s -H "X-aws-ec2-metadata-token: $token" "$meta/meta-data/public-ipv4")" = "${Address.PublicIp}" ]; do
+            sleep 3
+          done
+
+          apt-get update
+          apt-get install -y docker.io docker-buildx docker-compose-v2 git
+          snap install aws-cli --classic
+
+          git clone https://github.com/Sai-Koushik-Vimmadisetty/AI-Confessor /opt/confessor
+          cd /opt/confessor
+          git checkout "${GitRef}"
+
+          umask 077
+          key=$(aws ssm get-parameter --region "${AWS::Region}" --name "${ApiKeyParameter}" \
+            --with-decryption --query Parameter.Value --output text)
+          printf 'ANTHROPIC_API_KEY=%s\nDAILY_TURN_LIMIT=%s\n' "$key" "${DailyTurnLimit}" > .env
+
+          site="${SiteAddress}"
+          if [ -z "$site" ]; then
+            ip="${Address.PublicIp}"
+            site="$(echo "$ip" | tr . -).sslip.io"
+          fi
+          printf 'SITE_ADDRESS=%s\nCOMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml\n' "$site" >> .env
+          docker compose up -d --build
+
+Outputs:
+  Url:
+    Value: !If
+      - NoDomain
+      - !Sub
+        - https://${Name}.sslip.io
+        - Name: !Join ["-", !Split [".", !GetAtt Address.PublicIp]]
+      - !Sub https://${SiteAddress}
+  PointYourDomainHere:
+    Value: !GetAtt Address.PublicIp
+  Shell:
+    Value: !Sub aws ssm start-session --region ${AWS::Region} --target ${Server}

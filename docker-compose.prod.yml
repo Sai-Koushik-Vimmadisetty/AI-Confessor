@@ -1,0 +1,11 @@
+# https on a real domain:
+#   SITE_ADDRESS=confessor.example.com \
+#     docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+services:
+  web:
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set it to the domain that points here}
+    ports: !override
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"

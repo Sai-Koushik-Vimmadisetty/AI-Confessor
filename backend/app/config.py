@@ -1,79 +1,106 @@
-"""Environment-driven configuration. No secrets are hardcoded anywhere."""
+"""Settings, read from environment variables (or a local .env file)."""
+
+from functools import cached_property
+from typing import Literal
+
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ProviderName = Literal["anthropic", "openai", "mock"]
 
 
 class Settings(BaseSettings):
-    # LLM provider selection: "anthropic" | "openai" | "mock".
-    # Empty/unrecognized -> auto-select: anthropic if ANTHROPIC_API_KEY is set,
-    # else openai if OPENAI_API_KEY is set, else mock (no key needed).
-    # Adding a new provider = implement LLMClient in llm.py and register it here.
-    llm_provider: str = ""
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 
-    # Anthropic (Claude)
-    anthropic_api_key: str | None = None
-    # Family alias that tracks the latest Sonnet snapshot; override via env if needed.
-    anthropic_model: str = "claude-sonnet-4-6"
+    # --- Language model -----------------------------------------------------
+    # Empty means: Anthropic if its key is set, else OpenAI, else mock.
+    llm_provider: Literal["", "anthropic", "openai", "mock"] = ""
+    # Tried when the main provider fails before its first word.
+    llm_fallback: Literal["", "anthropic", "openai", "mock"] = ""
+    llm_max_tokens: int = Field(2048, ge=64, le=16_000)
+    llm_first_token_timeout_s: float = Field(20.0, gt=0)
 
-    # OpenAI
-    openai_api_key: str | None = None
+    anthropic_api_key: SecretStr | None = None
+    anthropic_model: str = "claude-sonnet-5-6"
+    # Lower effort means a quicker first word. Set to "none" for models without it.
+    anthropic_effort: Literal["none", "low", "medium", "high"] = "low"
+
+    openai_api_key: SecretStr | None = None
     openai_model: str = "gpt-4o"
-    openai_base_url: str | None = None  # override for proxies / Azure OpenAI compat endpoints
+    # Any OpenAI-compatible server, e.g. http://localhost:11434/v1 for Ollama.
+    openai_base_url: str | None = None
 
-    # Vosk speech-to-text
-    vosk_model_name: str = "vosk-model-small-en-us-0.15"
-    vosk_model_dir: str = "/app/models"  # mounted as a docker volume so it persists
-    stt_sample_rate: int = 16000  # Hz, 16-bit mono PCM expected from clients
+    # Shape of the mock model's stream. The latency benchmark sets these.
+    mock_first_token_ms: int = 150
+    mock_tokens_per_second: float = 40.0
 
-    # Text-to-speech (Microsoft Edge TTS — free, no API key required)
-    tts_enabled: bool = True
-    tts_voice: str = "en-US-AriaNeural"
+    # --- Speech -------------------------------------------------------------
+    stt_provider: Literal["moonshine", "vosk", "none"] = "moonshine"
+    tts_provider: Literal["piper", "edge", "none"] = "piper"
+    speech_model_dir: str = "models"
+    stt_threads: int = Field(2, ge=1, le=16)
+    tts_threads: int = Field(1, ge=1, le=16)
+    piper_speaker: int = Field(0, ge=0, le=903)
+    edge_voice: str = "en-US-AriaNeural"
 
-    # Conversation
-    max_history_messages: int = 20  # sliding window of recent messages sent to the LLM
-    system_prompt: str = (
-        "You are the AI Confessor, a warm, non-judgmental conversational companion. "
-        "People tell you what's on their mind and you respond with empathy, gentle humor, "
-        "and thoughtful perspective. Keep replies concise and conversational — "
-        "this is spoken dialogue, not an essay. Your replies are spoken aloud "
-        "to the listener, so never claim you are text-only or unable to talk. "
-        "Never claim to be human."
-    )
+    # --- Turn taking (hands-free mode) ---------------------------------------
+    vad_threshold: float = Field(0.5, gt=0, lt=1)
+    # Silence that ends a turn when the sentence sounds finished...
+    endpoint_ms: int = Field(700, ge=200, le=5000)
+    # ...and when it trails off ("and then I...").
+    endpoint_unfinished_ms: int = Field(1600, ge=200, le=10_000)
+    # Speech needed to interrupt a reply. Higher ignores more coughs and echo.
+    barge_in_ms: int = Field(320, ge=64, le=2000)
 
-    host: str = "0.0.0.0"
-    port: int = 8000
+    # --- Conversation ---------------------------------------------------------
+    max_history_messages: int = Field(40, ge=2)
+    max_history_chars: int = Field(24_000, ge=1000)
+    # How long a dropped connection can come back to its conversation.
+    session_ttl_s: int = Field(600, ge=0)
+    support_region: Literal["US", "GB", "IN", "INTL"] = "US"
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # --- Limits -----------------------------------------------------------------
+    # Extra origins allowed to open the socket. Same-origin always is.
+    allowed_origins: str = ""
+    access_code: SecretStr | None = None
+    max_sessions: int = Field(50, ge=1)
+    max_sessions_per_ip: int = Field(5, ge=1)
+    turns_per_minute_per_ip: int = Field(20, ge=1)
+    # Whole-server cap on model calls per UTC day. 0 turns it off.
+    daily_turn_limit: int = Field(0, ge=0)
+    idle_timeout_s: int = Field(900, ge=30)
+
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+    @field_validator("anthropic_api_key", "openai_api_key", "access_code")
+    @classmethod
+    def _blank_is_unset(cls, value: SecretStr | None) -> SecretStr | None:
+        return value if value and value.get_secret_value().strip() else None
+
+    @cached_property
+    def origins(self) -> frozenset[str]:
+        parts = (o.strip().rstrip("/").lower() for o in self.allowed_origins.split(","))
+        return frozenset(o for o in parts if o)
+
+    def provider_ready(self, name: ProviderName) -> bool:
+        if name == "anthropic":
+            return self.anthropic_api_key is not None
+        if name == "openai":
+            return self.openai_api_key is not None or bool(self.openai_base_url)
+        return True
 
     @property
-    def resolved_provider(self) -> str:
-        """Effective LLM provider after key availability is considered."""
-        want = (self.llm_provider or "").strip().lower()
-        if want == "anthropic":
-            return "anthropic" if self.anthropic_api_key else "mock"
-        if want == "openai":
-            return "openai" if self.openai_api_key else "mock"
-        if want == "mock":
-            return "mock"
-        # Anything else (including unset) -> auto-select by key availability.
-        if self.anthropic_api_key:
-            return "anthropic"
-        if self.openai_api_key:
-            return "openai"
+    def provider(self) -> ProviderName:
+        if self.llm_provider:
+            return self.llm_provider
+        for name in ("anthropic", "openai"):
+            if self.provider_ready(name):
+                return name
         return "mock"
 
-    @property
-    def resolved_model(self) -> str:
-        """Model ID for the effective provider (what /health and /api/config report)."""
-        if self.resolved_provider == "anthropic":
-            return self.anthropic_model
-        if self.resolved_provider == "openai":
-            return self.openai_model
-        return "mock"  # no live model in mock mode — don't imply otherwise
-
-    @property
-    def mock_mode(self) -> bool:
-        """True when no API key is configured — the app runs end-to-end with canned replies."""
-        return self.resolved_provider == "mock"
-
-
-settings = Settings()
+    def model_for(self, name: ProviderName) -> str:
+        return {
+            "anthropic": self.anthropic_model,
+            "openai": self.openai_model,
+            "mock": "mock",
+        }[name]
